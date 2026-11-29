@@ -36,3 +36,8 @@ events.json
 .pytest_cache/
 .ruff_cache/
 data/outputs/
+
+# 평가용 데이터와 외부 데이터셋 (올리지 않음)
+data/gold_test.jsonl
+data/qa_p3.csv
+data/external/
