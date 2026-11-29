@@ -20,6 +20,7 @@ PART_WORDS = [  # (단어, 시작시, 끝시)
 
 HOUR_RE = re.compile(r"(\d{1,2})\s*시(?!간)\s*(반|\d{1,2}\s*분)?")  # '2시간'은 제외
 HOUR_MARGIN = timedelta(hours=1)  # "3시쯤" -> 2시~4시
+AFTER_RE = re.compile(r"넘어|이후|지나서")  # "11시 넘어서" -> 11시부터 그날 끝까지
 AM_WORDS = ("새벽", "아침", "오전")
 PM_WORDS = ("오후", "저녁", "밤", "낮", "점심")
 
@@ -46,6 +47,8 @@ def get_time_range(question, now):
             h += 12
         center = day + timedelta(hours=h, minutes=minute)
         lo, hi = center - HOUR_MARGIN, center + HOUR_MARGIN
+        if AFTER_RE.search(question):
+            lo, hi = center, day + timedelta(days=1)
     return lo, min(hi, now)
 
 
@@ -157,10 +160,11 @@ class EventIndex:
 # 점수 범위가 임베딩마다 달라서 기준값도 임베딩별로 따로 정한다 (eval/eval_answerable.py로 측정).
 ANSWERABLE_RULE = {
     "tfidf": {"top_min": 0.60, "gap_min": 0.02},
-    # KURE: 개발 질문 42개 기준 정상 질문 30/30 유지, 답없음 10/12 걸러냄.
-    # 정상 질문을 '확인 불가'로 막는 게 더 나빠서, 경계값의 가운데로 잡음
-    # (답없음 최고 1등 0.505 / 정상 질문 최저 0.523, 답없음 최고 차이 0.008 / 정상 질문 최저 0.018)
-    "kure": {"top_min": 0.515, "gap_min": 0.015},
+    # KURE: 개발 질문 90개(답 있음 68 / 답없음 22) 기준. 정상 질문을 '확인 불가'로 막는 게 더 나빠서
+    # 정상 질문 68/68을 모두 살리는 값 중 답없음을 가장 많이 거르는 값으로 잡음 (답없음 9/22).
+    # 같은 질문("저녁 약은 드셨어?")이 날에 따라 답이 있기도 없기도 해서 점수만으로는 다 못 거름
+    # -> 나머지는 LLM이 기록을 보고 '확인 불가'라고 답해야 함
+    "kure": {"top_min": 0.435, "gap_min": 0.02},
 }
 
 
