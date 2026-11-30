@@ -28,7 +28,7 @@ def score(items, top_min, gap_min):
     """-> (답없음 정확도, 정상 질문 유지율, 전체 정확도, 맞힌 개수)"""
     rej = keep = 0
     for it in items:
-        ok, _ = is_answerable(it["hits"], top_min, gap_min)
+        ok, _ = is_answerable(it["hits"], top_min, gap_min, it["q"]["question"])
         if it["gold"] and ok:
             keep += 1
         elif not it["gold"] and not ok:
@@ -104,7 +104,7 @@ def main():
     rows = []
     for it in items:
         q = it["q"]
-        ok, why = is_answerable(it["hits"], *used)
+        ok, why = is_answerable(it["hits"], *used, q["question"])
         correct = ok == bool(it["gold"])
         top3 = ";".join(i for i, _ in it["hits"][:3])
         print(f"  {'O' if correct else 'X'} {q['qid']} {q['question']}  정답 {';'.join(it['gold']) or '없음'}"

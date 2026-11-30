@@ -1,4 +1,5 @@
 import json
+import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -17,8 +18,15 @@ PART_WORDS = [  # (단어, 시작시, 끝시)
 ]
 
 
+HOUR_RE = re.compile(r"(\d{1,2})\s*시(?!간)\s*(반|\d{1,2}\s*분)?")  # '2시간'은 제외
+HOUR_MARGIN = timedelta(hours=1)  # "3시쯤" -> 2시~4시
+AFTER_RE = re.compile(r"넘어|이후|지나서")  # "11시 넘어서" -> 11시부터 그날 끝까지
+AM_WORDS = ("새벽", "아침", "오전")
+PM_WORDS = ("오후", "저녁", "밤", "낮", "점심")
+
+
 def get_time_range(question, now):
-    """'오늘 아침' -> (05:00, 11:00)
+    """'오늘 아침' -> (05:00, 11:00), '오후 3시쯤' -> (14:00, 16:00)
     날짜 단어 없으면 오늘, 구간 단어 없으면 하루 전체, 끝은 now까지
     """
     offset = next((d for w, d in DAY_WORDS if w in question), 0)
@@ -28,6 +36,19 @@ def get_time_range(question, now):
         if w in question:
             lo, hi = day + timedelta(hours=h1), day + timedelta(hours=h2)
             break
+
+    m = HOUR_RE.search(question)
+    if m and 0 <= int(m.group(1)) <= 24:
+        h = int(m.group(1))
+        minute = 30 if m.group(2) == "반" else int(re.sub(r"\D", "", m.group(2) or "") or 0)
+        # 오후/저녁/밤이 있거나, 오전 단어 없이 1~6시면 오후로 본다 (집 안 일과 기준)
+        if h < 12 and (any(w in question for w in PM_WORDS)
+                       or (1 <= h <= 6 and not any(w in question for w in AM_WORDS))):
+            h += 12
+        center = day + timedelta(hours=h, minutes=minute)
+        lo, hi = center - HOUR_MARGIN, center + HOUR_MARGIN
+        if AFTER_RE.search(question):
+            lo, hi = center, day + timedelta(days=1)
     return lo, min(hi, now)
 
 
@@ -77,9 +98,16 @@ class Embedder:
         return v / (np.linalg.norm(v, axis=1, keepdims=True) + 1e-12)
 
 
+# 신뢰도가 이보다 낮은 이벤트는 근거로 쓰지 않는다 (공통형식: low confidence 제외)
+MIN_CONFIDENCE = 0.5
+
+
 # chromadb 없으면 numpy로 검색
 class EventIndex:
-    def __init__(self, events, embedder):
+    def __init__(self, events, embedder, min_confidence=MIN_CONFIDENCE):
+        n_all = len(events)
+        events = [e for e in events if float(e.get("confidence", 1.0)) >= min_confidence]
+        self.dropped = n_all - len(events)  # 신뢰도가 낮아 뺀 이벤트 수
         self.emb = embedder
         self.events = {e["event_id"]: e for e in events}
         self.ids = [e["event_id"] for e in events]
@@ -132,14 +160,26 @@ class EventIndex:
 # 점수 범위가 임베딩마다 달라서 기준값도 임베딩별로 따로 정한다 (eval/eval_answerable.py로 측정).
 ANSWERABLE_RULE = {
     "tfidf": {"top_min": 0.60, "gap_min": 0.02},
-    # "kure": eval_answerable.py --emb kure 실행 후 출력된 추천값으로 채우기
+    # KURE: 개발 질문 90개(답 있음 68 / 답없음 22) 기준. 정상 질문을 '확인 불가'로 막는 게 더 나빠서
+    # 정상 질문 68/68을 모두 살리는 값 중 답없음을 가장 많이 거르는 값으로 잡음 (답없음 9/22).
+    # 같은 질문("저녁 약은 드셨어?")이 날에 따라 답이 있기도 없기도 해서 점수만으로는 다 못 거름
+    # -> 나머지는 LLM이 기록을 보고 '확인 불가'라고 답해야 함
+    "kure": {"top_min": 0.435, "gap_min": 0.02},
 }
 
 
-def is_answerable(hits, top_min, gap_min):
-    """hits: search() 결과 [(event_id, score), ...] -> (답 있음 여부, 이유)"""
+OPEN_RE = re.compile(r"뭐|뭘|무엇|무슨 일")
+
+
+def is_answerable(hits, top_min, gap_min, question=""):
+    """hits: search() 결과 [(event_id, score), ...] -> (답 있음 여부, 이유)
+    '2시쯤 뭐 했어?'처럼 무엇이든 묻는 질문은 특정 행동과 닮을 필요가 없어서,
+    그 시간에 기록이 하나라도 있으면 답 있음으로 본다.
+    """
     if not hits:
         return False, "해당 시간에 기록 없음"
+    if OPEN_RE.search(question):
+        return True, f"무엇이든 묻는 질문 + 그 시간 기록 {len(hits)}건"
     top = hits[0][1]
     gap = top - hits[1][1] if len(hits) > 1 else top
     if top >= top_min or gap >= gap_min:
