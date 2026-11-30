@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 KST = ZoneInfo("Asia/Seoul")
 
-Action = Literal["약 복용", "물 마시기", "식사", "택배 수령", "출입", "기상", "휴식", "기타 활동"]
+Action = Literal["약 복용", "물 마시기", "식사", "택배 수령", "출입", "기상", "휴식", "기타 활동", "사람 없음"]
 Room = Literal["거실", "주방", "현관", "안방"]
 ACTIONS: list[str] = list(get_args(Action))
 ROOMS: list[str] = list(get_args(Room))
