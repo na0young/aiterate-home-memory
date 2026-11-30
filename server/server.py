@@ -15,7 +15,8 @@ from typing import Optional
 from fastapi import FastAPI
 from pydantic import BaseModel, Field, field_validator
 
-from retrieval.search import KST, Embedder, EventIndex, event_text, get_time_range, load_events, parse_now
+from retrieval.search import (ANSWERABLE_RULE, KST, Embedder, EventIndex, event_text, get_time_range,
+                              is_answerable, load_events, parse_now)
 
 try:
     from dotenv import load_dotenv
@@ -32,6 +33,10 @@ TOP_K = 5
 ROOT = Path(__file__).resolve().parents[1]
 EVENTS_FILE = os.getenv("EVENTS", "data/gold_dev.jsonl")
 TIME_FILTER = os.getenv("TIME_FILTER", "on") != "off"  # off면 시간 범위 무시하고 검색
+# 검색 단계 답없음 판정: 관련 기록이 없어 보이면 LLM에 안 묻고 바로 '확인 불가'
+# 기본은 꺼짐: 정답 이벤트에선 효과 있지만(답없음 3/22 -> 9/22, 정상 질문 68/68 유지)
+# VLM 이벤트에선 정상 질문 10개를 막아서(68 -> 58). 켜려면 ANSWERABLE=on
+ANSWER_RULE = ANSWERABLE_RULE.get(EMB) if os.getenv("ANSWERABLE", "off") == "on" else None
 
 RULES = (
     "당신은 집 안 기록을 보고 답하는 도우미입니다. 아래 [기록]만 근거로 한국어로 짧게 답하세요.\n"
@@ -100,8 +105,11 @@ def ask(body: AskIn):
     found = [{"event_id": i, "score": round(s, 3), "text": event_text(index.events[i]),
               "time": index.events[i]["start_text"]} for i, s in hits]
 
+    answerable, why = is_answerable(hits, **ANSWER_RULE, question=body.question) if ANSWER_RULE else (bool(hits), "")
     if not hits:
         answer, model, cited = "확인 불가 (해당 시간에 기록이 없어요)", None, []
+    elif not answerable:
+        answer, model, cited = "확인 불가 (관련된 기록이 없어요)", None, []
     else:
         records = "\n".join(f"[{f['event_id']}] {f['time']} {f['text']}"
                             for f in sorted(found, key=lambda f: f["time"]))
@@ -121,6 +129,7 @@ def ask(body: AskIn):
         "unanswerable": "확인 불가" in answer,
         "time_range": [f"{lo:%Y-%m-%d %H:%M}", f"{hi:%Y-%m-%d %H:%M}"],
         "retrieved": found,
+        "answerable_check": why,
         "model": model,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
@@ -132,6 +141,8 @@ def health():
         "event_count": len(index.events),
         "events_file": EVENTS_FILE,
         "time_filter": TIME_FILTER,
+        "answerable_rule": ANSWER_RULE,
+        "low_confidence_dropped": index.dropped,
     }
 
 @app.get("/events")
