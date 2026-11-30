@@ -35,12 +35,17 @@ from ingest.config import (
     VIDEO_DIR,
 )
 from ingest.schemas import KST, START_TEXT_FORMAT, Event, FrameRecord
-from ingest.vlm import VLMResponseError, describe_frame
+from ingest.vlm import ABSENT, VLMResponseError, describe_frame
 
 VIDEO_EXTENSIONS = {".mp4", ".mov"}  # 소문자로 비교한다 (.MOV도 해당)
 VIDEO_ID_PATTERN = re.compile(r"^p(?P<person>\d)_(?P<scene>\d{2})_")
 START_FORMAT = "%Y-%m-%d %H:%M"
 FRAMES_SUFFIX = ".frames.jsonl"  # 프레임 기록 파일 이름의 끝 (events.jsonl과 구분)
+ABSORB_MAX_SEC = 3.0  # 이 시간 이하로 끼인 '기타 활동'/'사람 없음'은 앞뒤 행동에 흡수
+FLICKER_LABELS = {"기타 활동", ABSENT}  # 흡수해도 되는 라벨 (구체적 행동은 흡수 대상이 아님)
+CONFIDENCE_FLOOR = 0.1  # 앞뒤 프레임이 달라도 이벤트는 남기고 confidence만 낮춘다
+# 파일이 옆으로 누워 저장된 영상 (예: "p2_03"). 프레임을 반시계로 90도 돌려서 VLM에 넣는다.
+ROTATE_CCW_VIDEOS = {"p2_03", "p2_04", "p2_05", "p2_06", "p2_11", "p2_12", "p2_16"}
 
 
 # ---------------------------------------------------------------------------
@@ -106,13 +111,24 @@ def iter_frames(video_path: Path, gap_sec: float) -> Iterator[tuple[float, np.nd
         cap.release()
 
 
+def needs_rotation(video_id: str) -> bool:
+    """영상 이름('p2_03_living')의 앞부분이 ROTATE_CCW_VIDEOS에 있으면 True."""
+    match = VIDEO_ID_PATTERN.match(video_id)
+    return match is not None and f"p{match['person']}_{match['scene']}" in ROTATE_CCW_VIDEOS
+
+
 def describe_video(video_path: Path, gap_sec: float, scene: Scene) -> list[FrameRecord]:
     """영상의 프레임을 하나씩 VLM에 넣고 FrameRecord 목록을 돌려준다.
 
     VLM 응답이 형식에 끝내 맞지 않은 프레임은 ok=False로 기록하고 계속 진행한다.
     """
     records: list[FrameRecord] = []
+    rotate = needs_rotation(video_path.stem)
+    if rotate:
+        print("  [회전] 반시계 방향으로 90도 돌려서 처리합니다.")
     for t_sec, frame in iter_frames(video_path, gap_sec):
+        if rotate:
+            frame = cv2.rotate(frame, cv2.ROTATE_90_COUNTERCLOCKWISE)
         started = time.perf_counter()
         try:
             result, attempts = describe_frame(frame)
@@ -161,38 +177,91 @@ class Segment:
     observed: bool
 
 
-def merge_records(records: list[FrameRecord]) -> list[Segment]:
+def _runs(labels: list[str]) -> list[list]:
+    """연속된 같은 라벨을 [라벨, 시작 번호, 끝 번호(포함)]로 묶는다."""
+    runs: list[list] = []
+    for index, label in enumerate(labels):
+        if runs and runs[-1][0] == label:
+            runs[-1][2] = index
+        else:
+            runs.append([label, index, index])
+    return runs
+
+
+def absorb_flickers(labels: list[str], max_frames: int) -> list[str]:
+    """같은 구체적 행동 사이에 끼인 짧은 '기타 활동'/'사람 없음'을 앞뒤 행동으로 바꾼다.
+
+    구체적 행동(약 복용, 출입, 물 마시기 …)은 짧아도 절대 지우지 않는다.
+    """
+    labels = list(labels)
+    if max_frames <= 0:
+        return labels
+    changed = True
+    while changed:
+        changed = False
+        runs = _runs(labels)
+        for i in range(1, len(runs) - 1):
+            label, first, last = runs[i]
+            before, after = runs[i - 1][0], runs[i + 1][0]
+            if (
+                label in FLICKER_LABELS
+                and last - first + 1 <= max_frames
+                and before == after
+                and before not in FLICKER_LABELS
+            ):
+                labels[first : last + 1] = [before] * (last - first + 1)
+                changed = True
+                break
+    return labels
+
+
+def merge_records(
+    records: list[FrameRecord], absorb_sec: float = ABSORB_MAX_SEC
+) -> list[Segment]:
     """같은 행동이 이어지는 프레임을 구간 하나로 묶는다.
 
     - 사람이 없는 프레임은 구간을 끊는다.
     - 형식 오류로 결과가 없는 프레임은 건너뛰고, 구간은 끊지 않는다.
+    - 같은 구체적 행동 사이에 absorb_sec초 이하로 끼인 '기타 활동'/'사람 없음'은 앞뒤 행동에 흡수한다.
+      (구체적 행동은 지우지 않는다. 1프레임만 나온 행동은 이벤트를 남기되 confidence만 낮춘다.)
+    - confidence = 프레임 confidence x 구간 안 앞뒤 프레임이 같은 행동이라고 한 비율 (최소 CONFIDENCE_FLOOR)
     """
-    # TODO: 짧게 끊긴 구간 흡수, 여러 프레임을 묶어 판단
+    frames = [
+        r
+        for r in sorted(records, key=lambda r: r.t_sec)
+        if r.ok and r.result is not None
+    ]
+    if not frames:
+        return []
+    raw = [
+        r.result.action if r.result.person_present else ABSENT  # type: ignore[union-attr]
+        for r in frames
+    ]
+    gap = infer_gap(frames)
+    final = absorb_flickers(raw, int(absorb_sec / gap + 1e-6))
+
     segments: list[Segment] = []
-    current: Segment | None = None
-    for record in sorted(records, key=lambda r: r.t_sec):
-        result = record.result
-        if not record.ok or result is None:
+    for label, first, last in _runs(final):
+        if label == ABSENT:
             continue
-        if not result.person_present:
-            current = None
-            continue
-        if current is not None and current.action == result.action:
-            current.end_sec = record.t_sec
-            current.objects |= set(result.objects)
-            current.confidences.append(result.confidence)
-            current.observed = current.observed and result.observed
-            continue
-        current = Segment(
-            action=result.action,
-            description=result.description,
-            start_sec=record.t_sec,
-            end_sec=record.t_sec,
-            objects=set(result.objects),
-            confidences=[result.confidence],
-            observed=result.observed,
+        own = [i for i in range(first, last + 1) if raw[i] == label] or [first]
+        scores = []
+        for i in range(first, last + 1):
+            neighbors = [raw[j] for j in (i - 1, i + 1) if first <= j <= last]
+            agree = sum(n == label for n in neighbors) / len(neighbors) if neighbors else 0.0
+            scores.append(frames[i].result.confidence * agree)  # type: ignore[union-attr]
+        results = [frames[i].result for i in own]
+        segments.append(
+            Segment(
+                action=label,
+                description=results[0].description,  # type: ignore[union-attr]
+                start_sec=frames[first].t_sec,
+                end_sec=frames[last].t_sec,
+                objects={o for r in results for o in r.objects},  # type: ignore[union-attr]
+                confidences=[max(CONFIDENCE_FLOOR, mean(scores))],
+                observed=all(r.observed for r in results),  # type: ignore[union-attr]
+            )
         )
-        segments.append(current)
     return segments
 
 
@@ -298,7 +367,7 @@ def load_frame_records(path: Path) -> list[FrameRecord]:
         return [FrameRecord.model_validate_json(line) for line in f if line.strip()]
 
 
-def make_events(run_dir: Path) -> list[Event]:
+def make_events(run_dir: Path, absorb_sec: float = ABSORB_MAX_SEC) -> list[Event]:
     """저장된 프레임 기록을 병합해 이벤트 목록을 만든다. (VLM을 부르지 않는다)"""
     events: list[Event] = []
     for path in frames_files(run_dir):
@@ -308,7 +377,7 @@ def make_events(run_dir: Path) -> list[Event]:
             continue
         first = records[0]
         video_start = datetime.strptime(first.video_start, START_FORMAT)
-        segments = merge_records(records)
+        segments = merge_records(records, absorb_sec)
         events += to_events(first.video_id, first.room, video_start, segments, infer_gap(records))
     return sorted(events, key=lambda event: (event.start_ts, event.event_id))
 
@@ -326,6 +395,12 @@ def parse_args() -> argparse.Namespace:
         "--merge-only",
         action="store_true",
         help="VLM 없이 저장된 프레임 기록으로 이벤트만 다시 만들기",
+    )
+    parser.add_argument(
+        "--absorb-sec",
+        type=float,
+        default=ABSORB_MAX_SEC,
+        help="끼인 '기타 활동'/'사람 없음'을 흡수할 최대 길이(초). 0이면 흡수 안 함",
     )
     return parser.parse_args()
 
@@ -351,7 +426,7 @@ def main() -> None:
             lines = "".join(record.model_dump_json() + "\n" for record in records)
             frames_path.write_text(lines, encoding="utf-8")
 
-    events = make_events(run_dir)
+    events = make_events(run_dir, args.absorb_sec)
     events_path = run_dir / "events.jsonl"
     events_path.write_text("".join(e.to_jsonl_line() + "\n" for e in events), encoding="utf-8")
 
