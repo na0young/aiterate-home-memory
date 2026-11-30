@@ -34,8 +34,9 @@ ROOT = Path(__file__).resolve().parents[1]
 EVENTS_FILE = os.getenv("EVENTS", "data/gold_dev.jsonl")
 TIME_FILTER = os.getenv("TIME_FILTER", "on") != "off"  # off면 시간 범위 무시하고 검색
 # 검색 단계 답없음 판정: 관련 기록이 없어 보이면 LLM에 안 묻고 바로 '확인 불가'
-# (임베딩별 기준값이 retrieval/search.py ANSWERABLE_RULE에 있을 때만 동작, 실험용으로 ANSWERABLE=off)
-ANSWER_RULE = ANSWERABLE_RULE.get(EMB) if os.getenv("ANSWERABLE", "on") != "off" else None
+# 기본은 꺼짐: 정답 이벤트에선 효과 있지만(답없음 3/22 -> 9/22, 정상 질문 68/68 유지)
+# VLM 이벤트에선 정상 질문 10개를 막아서(68 -> 58). 켜려면 ANSWERABLE=on
+ANSWER_RULE = ANSWERABLE_RULE.get(EMB) if os.getenv("ANSWERABLE", "off") == "on" else None
 
 RULES = (
     "당신은 집 안 기록을 보고 답하는 도우미입니다. 아래 [기록]만 근거로 한국어로 짧게 답하세요.\n"
