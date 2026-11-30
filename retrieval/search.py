@@ -99,7 +99,7 @@ class Embedder:
 
 
 # 신뢰도가 이보다 낮은 이벤트는 근거로 쓰지 않는다 (공통형식: low confidence 제외)
-MIN_CONFIDENCE = 0.5
+MIN_CONFIDENCE = 0.0
 
 
 # chromadb 없으면 numpy로 검색
