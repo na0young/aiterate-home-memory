@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 from retrieval.search import (ANSWERABLE_RULE, KST, Embedder, EventIndex, event_text, get_time_range,
@@ -39,7 +40,8 @@ TIME_FILTER = os.getenv("TIME_FILTER", "on") != "off"  # off면 시간 범위 �
 ANSWER_RULE = ANSWERABLE_RULE.get(EMB) if os.getenv("ANSWERABLE", "off") == "on" else None
 
 RULES = (
-    "당신은 집 안 기록을 보고 답하는 도우미입니다. 아래 [기록]만 근거로 한국어로 짧게 답하세요.\n"
+    "당신은 집 안 기록을 보고 답하는 도우미입니다. 아래 [기록]만 근거로 한국어 존댓말로 답하세요.\n"
+    "- 행동 여부를 물으면 '네, 드셨습니다'처럼 짧게 끝내지 말고, 기록에 나온 시각·장소·구체적인 행동을 자연스러운 한 문장으로 설명하세요. 기록에 없는 세부 사항은 생략하세요.\n"
     "- 근거로 쓴 기록 번호를 [E1003]처럼 붙이세요.\n"
     "- 횟수를 묻으면 해당하는 기록 개수를 세서 답하세요.\n"
     "- 기록에 근거가 없거나, 행동이 끝까지 보이지 않아 확실하지 않으면 '확인 불가'라고 답하고 이유를 한 줄로 쓰세요.\n"
@@ -100,10 +102,10 @@ def ask(body: AskIn):
     t0 = time.perf_counter()
     now = parse_now(body.now) if body.now else datetime.now(KST)
     lo, hi = get_time_range(body.question, now)
-    #hits = index.search(body.question, k=TOP_K, time_range=(lo, hi))
     hits = index.search(body.question, k=TOP_K, time_range=(lo, hi) if TIME_FILTER else None)  # 시간 범위 무시하고 검색
     found = [{"event_id": i, "score": round(s, 3), "text": event_text(index.events[i]),
               "time": index.events[i]["start_text"]} for i, s in hits]
+    sent = 0
 
     answerable, why = is_answerable(hits, **ANSWER_RULE, question=body.question) if ANSWER_RULE else (bool(hits), "")
     if not hits:
@@ -119,7 +121,8 @@ def ask(body: AskIn):
             answer, model = generate(prompt)
         except Exception as e:  # LLM 연결 실패해도 검색 결과는 반환
             answer, model = f"(답변 모델 연결 안 됨: {type(e).__name__}) 검색된 근거만 표시", None
-        #cited = sorted(set(re.findall(r"E\d{4}", answer)))
+        if model and model.startswith("gemini"):
+            sent = len(prompt.encode("utf-8"))
         cited = sorted(set(re.findall(r"E\d{4}(?:-\d+)?", answer)))
 
     return {
@@ -131,6 +134,7 @@ def ask(body: AskIn):
         "retrieved": found,
         "answerable_check": why,
         "model": model,
+        "external_bytes": sent,
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
 
@@ -148,3 +152,7 @@ def health():
 @app.get("/events")
 def list_events():
     return list(index.events.values())
+
+@app.get("/", include_in_schema=False)
+def demo():
+    return FileResponse(ROOT / "server" /"static" / "index.html")
